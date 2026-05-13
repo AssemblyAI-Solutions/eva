@@ -42,9 +42,13 @@ def _get_server_class(framework: str) -> type[AbstractAssistantServer]:
         from eva.assistant.elevenlabs_server import ElevenLabsAssistantServer
 
         return ElevenLabsAssistantServer
+    elif framework == "assemblyai":
+        from eva.assistant.assemblyai_server import AssemblyAIAssistantServer
+
+        return AssemblyAIAssistantServer
     else:
         raise ValueError(
-            f"Unknown framework: {framework!r}. Supported: pipecat, openai_realtime, gemini_live, elevenlabs"
+            f"Unknown framework: {framework!r}. Supported: pipecat, openai_realtime, gemini_live, elevenlabs, assemblyai"
         )
 
 
@@ -301,13 +305,15 @@ class ConversationWorker:
         if self._user_simulator is None:
             raise RuntimeError("User simulator not initialized")
 
-        ended_reason = await self._user_simulator.run_conversation()
-
-        # Collect stats from assistant
-        if self._assistant_server:
-            self._conversation_stats = self._assistant_server.get_conversation_stats()
-
-        return ended_reason
+        try:
+            ended_reason = await self._user_simulator.run_conversation()
+            return ended_reason
+        finally:
+            if self._assistant_server:
+                try:
+                    self._conversation_stats = self._assistant_server.get_conversation_stats()
+                except Exception as e:
+                    logger.warning(f"Failed to collect conversation stats: {e}")
 
     def _resolve_framework_logs_path(self) -> str:
         """Resolve the framework/pipecat logs path, preferring framework_logs.jsonl."""
