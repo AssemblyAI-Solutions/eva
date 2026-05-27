@@ -12,8 +12,11 @@ import uvicorn
 from fastapi import FastAPI, WebSocket
 from pipecat.frames.frames import (
     CancelFrame,
+    EndFrame,
     LLMRunFrame,
     TTSSpeakFrame,
+    UserStoppedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.observers.loggers.metrics_log_observer import MetricsLogObserver
 from pipecat.pipeline.parallel_pipeline import ParallelPipeline
@@ -47,6 +50,7 @@ from eva.assistant.pipeline.audio_llm_processor import (
     InputTranscriptionContextFilter,
 )
 from eva.assistant.pipeline.observers import BenchmarkLogObserver, MetricsFileObserver, WallClock
+from eva.assistant.pipeline.trace_observer import TraceObserver
 from eva.assistant.pipeline.realtime_llm import InstrumentedRealtimeLLMService
 from eva.assistant.pipeline.services import (
     create_audio_llm_client,
@@ -434,6 +438,7 @@ class PipecatAssistantServer(AbstractAssistantServer):
                 BenchmarkLogObserver(str(self.output_dir), self.conversation_id, clock=wall_clock),
                 MetricsLogObserver(),  # Log all metrics to console
                 self._metrics_observer,  # Write metrics to JSONL file
+                TraceObserver(self.output_dir / "trace.jsonl"),  # forensic per-frame timeline
             ]
 
             self._task = PipelineTask(
@@ -598,9 +603,25 @@ class PipecatAssistantServer(AbstractAssistantServer):
         async def on_client_disconnected(transport, client):
             logger.info("Pipeline client disconnected")
             await audiobuffer.stop_recording()
+            # Give the STT service a chance to commit any pending transcript before
+            # we tear down. Without this, abrupt CancelFrame can leave AssemblyAI's
+            # u3-rt-pro WebSocket holding a partial — it then waits for its server-side
+            # inactivity timeout (~10s) before committing, which leaks into the next
+            # turn's latency or gets dropped entirely.
+            #   1. UserStoppedSpeakingFrame + VADUserStoppedSpeakingFrame triggers the
+            #      STT plugin to flush (AAI plugin sends `ForceEndpoint` on the VAD
+            #      frame; Deepgram and ElevenLabs honor the same protocol).
+            #   2. EndFrame replaces CancelFrame so each processor (STT, LLM, TTS)
+            #      gets to run its graceful `_disconnect` path — which sends the
+            #      provider's session-end message (e.g. AAI's `{"type":"Terminate"}`).
+            await task.queue_frames([
+                UserStoppedSpeakingFrame(),
+                VADUserStoppedSpeakingFrame(),
+            ])
+            await asyncio.sleep(0.5)
             await user_aggregator.reset()
             await assistant_aggregator.reset()
-            await task.queue_frames([CancelFrame()])
+            await task.queue_frames([EndFrame()])
 
         @audiobuffer.event_handler("on_audio_data")
         async def on_audio_data(buffer, audio, sample_rate, num_channels):

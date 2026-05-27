@@ -15,10 +15,7 @@ from pipecat.frames.frames import (
     TTSStartedFrame,
     TTSStoppedFrame,
 )
-from pipecat.services.assemblyai.stt import (
-    AssemblyAIConnectionParams,
-    AssemblyAISTTService,
-)
+from pipecat.services.assemblyai.stt import AssemblyAISTTService
 from pipecat.services.cartesia.stt import CartesiaLiveOptions, CartesiaSTTService
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
@@ -118,14 +115,50 @@ def create_stt_service(
     url, _stt_url_counter = _resolve_url(params, _stt_url_counter)
 
     if model_lower == "assemblyai":
-        logger.info(f"Using AssemblyAI STT: {params['model']}")
+        # Use the modern `settings=AssemblyAISTTService.Settings(...)` API (the legacy
+        # `connection_params=` path is deprecated and has a known bug in 0.0.108 where it
+        # references `formatted_finals` on a model that doesn't define it).
+        # Plumb every Settings field through EVA_MODEL__STT_PARAMS so we can sweep
+        # vad_threshold / min_turn_silence / max_turn_silence / etc.
+        _aai_passthrough = {
+            k: params[k]
+            for k in (
+                "formatted_finals",
+                "word_finalization_max_wait_time",
+                "end_of_turn_confidence_threshold",
+                "min_turn_silence",
+                "max_turn_silence",
+                "vad_threshold",
+                "keyterms_prompt",
+                "prompt",
+                "language_detection",
+                "format_turns",
+                "speaker_labels",
+                "domain",
+            )
+            if k in params
+        }
+        logger.info(
+            f"Using AssemblyAI STT: model={params['model']} extra_params={_aai_passthrough}"
+        )
+        settings = AssemblyAISTTService.Settings(
+            model=params["model"],
+            language=language_code,
+            **_aai_passthrough,
+        )
+        # vad_force_turn_endpoint defaults to True (pipecat default). When True (Pipecat-mode),
+        # pipecat sends `ForceEndpoint` on Silero VAD stop and AAI commits the final transcript
+        # immediately — same behavior pattern as Deepgram's autonomous-commit nova-3 plugin, so
+        # the comparison is apples-to-apples. When False (AAI-mode), AAI's u3-rt-pro waits for
+        # its own server-side `max_turn_silence` (~2400 ms default), which introduces a ~1-2 s
+        # commit lag on every turn. Use False only when explicitly sweeping AAI's own
+        # vad_threshold / min_turn_silence / max_turn_silence params.
+        vad_force_turn_endpoint = params.get("vad_force_turn_endpoint", True)
         return AssemblyAISTTService(
             api_key=api_key,
-            language=language_code,
-            connection_params=AssemblyAIConnectionParams(
-                sample_rate=SAMPLE_RATE,
-                speech_model=params["model"],
-            ),
+            sample_rate=SAMPLE_RATE,
+            settings=settings,
+            vad_force_turn_endpoint=vad_force_turn_endpoint,
         )
 
     elif model_lower == "cartesia":
